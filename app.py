@@ -27,13 +27,13 @@ from appearance_dedup import (
     extract_best_face, get_face_embedding,
     DEDUP_EMBEDDING_INTERVAL, STAFF_CONFIRM_MATCHES,
 )
+from reid_tracker import ReIDTracker
 
 # ─────────────────────────────────────────────
 # CONFIG
 # ─────────────────────────────────────────────
-VIDEO_PATH       = "/root/steakaway videos/Raya St_ch2_20260228185934_20260228195934.mp4"
-MODEL_PATH       = "yolo11m.pt"
-TRACKER_CFG      = "custom_tracker.yaml"
+VIDEO_PATH       = "D:\\steakaway videos\\Raya St_ch2_20260228185934_20260228195934.mp4"
+MODEL_PATH       = "yolo26m.pt"
 STAFF_PHOTOS_DIR = "staff_photos"
 
 MIN_CROP_PX      = 40
@@ -152,11 +152,12 @@ def draw_track_info(frame, box, label: str, color: tuple, score: float = None):
 
 def init_state():
     defaults = {
-        "classifier":      None,   # BehavioralClassifier (created after first frame)
+        "classifier":      None,
         "dedup":           AppearanceDedup(),
+        "reid_tracker":    None,   # ReIDTracker (created after model loads)
         "customer_count":  0,
         "counted_ids":     set(),
-        "staff_votes":     {},     # track_id -> positive face match count
+        "staff_votes":     {},
         "last_frame_idx":  0,
         "running":         False,
         "error_msg":       None,
@@ -254,14 +255,17 @@ if st.session_state.running:
         st.session_state.running = False
         st.stop()
 
-    tracker_arg = TRACKER_CFG if Path(TRACKER_CFG).exists() else "bytetrack.yaml"
-
     try:
         model = load_model(MODEL_PATH)
     except Exception as e:
         st.session_state.error_msg = f"Failed to load model: {e}"
         st.session_state.running = False
         st.stop()
+
+    # Initialize ReID tracker (persists across reruns via session state)
+    if st.session_state.reid_tracker is None:
+        st.session_state.reid_tracker = ReIDTracker()
+    reid_tracker: ReIDTracker = st.session_state.reid_tracker
 
     # Load staff gallery
     staff_gallery = load_staff_gallery(STAFF_PHOTOS_DIR)
@@ -318,20 +322,22 @@ if st.session_state.running:
             frame_idx += 1
             frame_h, frame_w = frame.shape[:2]
 
-            # Initialize classifier on first frame (needs dimensions)
+            # Initialize classifier on first frame
             if st.session_state.classifier is None:
                 st.session_state.classifier = BehavioralClassifier(
                     frame_w, frame_h, fps)
             classifier: BehavioralClassifier = st.session_state.classifier
 
-            # ── YOLO tracking ──
+            # ── YOLO detection + Norfair ReID tracking ──
             try:
-                results = model.track(
-                    frame, persist=True, classes=[0], tracker=tracker_arg)
+                # Detection only (no built-in tracking)
+                results = model(frame, classes=[0], verbose=False)
+                # Norfair tracks with ReID embeddings
+                tracks = reid_tracker.update(results, frame, frame_idx)
             except Exception as e:
                 continue
 
-            # Warm-up: run tracker silently to rebuild state
+            # Warm-up: run through silently
             if warming_up:
                 if frame_idx >= resume_frame:
                     warming_up = False
@@ -340,21 +346,22 @@ if st.session_state.running:
 
             st.session_state.last_frame_idx = frame_idx
 
-            if results[0].boxes.id is None:
+            if not tracks:
                 draw_phase_overlay(frame, classifier.get_phase(frame_idx),
                                    frame_idx, st.session_state.customer_count,
                                    frame_h)
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                frame_placeholder.image(frame_rgb, channels="RGB",
-                                        use_container_width=True)
+                video_writer.write(frame)
+                if frame_idx % 3 == 0:
+                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    frame_placeholder.image(frame_rgb, channels="RGB",
+                                            use_container_width=True)
+                    time.sleep(0.01)
                 continue
 
-            boxes = results[0].boxes.xyxy.cpu().numpy().astype(int)
-            ids = results[0].boxes.id.cpu().numpy().astype(int)
             phase = classifier.get_phase(frame_idx)
 
-            # ── Process each detection ──
-            for box, track_id in zip(boxes, ids):
+            # ── Process each tracked person ──
+            for track_id, box in tracks:
                 str_id = str(track_id)
                 box_area = max(0, box[2]-box[0]) * max(0, box[3]-box[1])
                 if box_area < MIN_BOX_AREA:
