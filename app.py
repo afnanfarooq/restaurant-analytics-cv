@@ -1,9 +1,15 @@
 """
-app.py
-──────
+app.py (v2)
+───────────
 Zero-Config Smart Restaurant Customer Counter
 Drop into any restaurant. No zones. No lines. No setup.
 Just provide staff photos and point it at a video feed.
+
+v2 changes:
+  - Body embeddings for tracking + dedup (via boxmot OSNet)
+  - Face embeddings kept only for staff gallery matching
+  - Syncs body embeddings from ReIDTracker into dedup module
+  - Updated stats display (stations, calibrations)
 """
 
 import streamlit as st
@@ -25,7 +31,7 @@ from behavioral_classifier import (
 from appearance_dedup import (
     AppearanceDedup, StaffGallery,
     extract_best_face, get_face_embedding,
-    DEDUP_EMBEDDING_INTERVAL, STAFF_CONFIRM_MATCHES,
+    STAFF_CONFIRM_MATCHES,
 )
 from reid_tracker import ReIDTracker
 
@@ -154,7 +160,7 @@ def init_state():
     defaults = {
         "classifier":      None,
         "dedup":           AppearanceDedup(),
-        "reid_tracker":    None,   # ReIDTracker (created after model loads)
+        "reid_tracker":    None,
         "customer_count":  0,
         "counted_ids":     set(),
         "staff_votes":     {},
@@ -332,7 +338,7 @@ if st.session_state.running:
             try:
                 # Detection only (no built-in tracking)
                 results = model(frame, classes=[0], verbose=False)
-                # Norfair tracks with ReID embeddings
+                # Norfair tracks with ReID body embeddings
                 tracks = reid_tracker.update(results, frame, frame_idx)
             except Exception as e:
                 continue
@@ -374,11 +380,12 @@ if st.session_state.running:
                 profile = classifier.profiles[str_id]
 
                 # ── Staff face matching ──
+                # (Still uses face embeddings — appropriate because
+                #  staff photos are frontal/posed shots)
                 if (not profile.is_face_matched_staff
                     and crop is not None
                     and staff_gallery.count() > 0):
 
-                    # Check more aggressively during learning phase
                     interval = (STAFF_CHECK_EARLY_INTERVAL
                                 if phase == "LEARNING"
                                 else STAFF_CHECK_NORMAL_INTERVAL)
@@ -396,11 +403,12 @@ if st.session_state.running:
                                     st.session_state.customer_count = max(
                                         0, st.session_state.customer_count - 1)
 
-                # ── Collect appearance embeddings (for dedup) ──
-                if (crop is not None
-                    and not profile.is_face_matched_staff
+                # ── Sync body embeddings from tracker into dedup ──
+                # v2: Uses full-body embeddings from ReIDTracker (works from any angle)
+                # instead of face embeddings (which fail ~80% with overhead cameras)
+                if (not profile.is_face_matched_staff
                     and profile.classification != "STAFF"):
-                    dedup.try_extract_embedding(str_id, crop, frame_idx)
+                    dedup.sync_from_tracker(str_id, reid_tracker)
 
                 # ── Classification + Counting ──
                 classification = classifier.classify(str_id, frame_idx)
@@ -504,9 +512,6 @@ if st.session_state.running:
                     int(db[0]), int(db[1]), int(db[2]), int(db[3]),
                 ])
 
-            # ── Proximity analysis (once per frame, all tracks) ──
-            # (proximity analysis removed — unreliable with overhead cameras)
-
             # ── Phase overlay ──
             draw_phase_overlay(frame, phase, frame_idx,
                                st.session_state.customer_count, frame_h)
@@ -530,6 +535,8 @@ if st.session_state.running:
                     f"**Staff gallery:** {staff_gallery.count()} embeddings  \n"
                     f"**Dedup gallery:** {len(dedup.customer_embeddings)} customers  \n"
                     f"**Calibrated:** {cal}  \n"
+                    f"**Calibrations:** {stats.get('calibrations', 0)}  \n"
+                    f"**Stations found:** {stats.get('stations', 0)}  \n"
                     f"**Disp thresholds:** high={stats['disp_high']} med={stats['disp_med']}  \n"
                     f"**Frame:** {frame_idx}"
                 )
@@ -544,23 +551,24 @@ if st.session_state.running:
                         rec_d = p.recent_avg_displacement(90)
                         ent = p.entropy()
                         settled = "Y" if p.is_settled else "N"
+                        stn = getattr(p, 'station_visit_count', 0)
+                        sam = "Y" if getattr(p, 'settled_after_movement', False) else "N"
                         track_lines.append(
                             f"**{tid}** — {p.classification} | "
                             f"disp:{disp:.1f} rec:{rec_d:.1f} "
                             f"ent:{ent:.3f} settled:{settled} "
+                            f"stn:{stn} sam:{sam} "
                             f"score:{p.staff_score:.0f}"
                         )
                 if track_lines:
                     tracks_placeholder.markdown("\n\n".join(track_lines))
 
             # ── Display (throttled to ~10 FPS for Streamlit) ──
-            # Process every frame for accuracy, but only DISPLAY every 3rd
-            # frame to let Streamlit flush the image to the browser
             if frame_idx % 3 == 0:
                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 frame_placeholder.image(frame_rgb, channels="RGB",
                                         use_container_width=True)
-                time.sleep(0.01)  # yield to Streamlit's event loop
+                time.sleep(0.01)
 
     except Exception:
         st.session_state.error_msg = (
@@ -586,6 +594,7 @@ if st.session_state.running:
                         "is_counted", "customer_label",
                         "first_frame", "last_frame",
                         "avg_x", "avg_y",
+                        "station_visits", "settled_after_movement",
                     ])
                     for tid, p in sorted(classifier.profiles.items(),
                                           key=lambda x: x[1].first_seen):
@@ -610,6 +619,8 @@ if st.session_state.running:
                             p.last_seen,
                             round(avg_pos[0], 1),
                             round(avg_pos[1], 1),
+                            getattr(p, 'station_visit_count', 0),
+                            getattr(p, 'settled_after_movement', False),
                         ])
 
                 info_bar.success(
@@ -635,3 +646,4 @@ else:
     
     **No zones to draw. No entrance lines to configure. No thresholds to tune.**
     """)
+    
