@@ -1,14 +1,19 @@
 """
-vlm_annotator.py
-────────────────
+vlm_annotator.py (v5 — sole authority)
+───────────────────────────────────────
 VLM-based staff detection using GPT-5 Nano (OpenAI).
 
-Tuned for dynamic restaurant scenes:
-  - First call at ~4 sec
-  - New pending tracks trigger after ~15 sec  
-  - Periodic sweep every ~2 min
-  - 5 sec cooldown between calls
-  - Up to 60 calls/hour
+v5: VLM is now the SOLE authority for staff classification.
+Everyone defaults to CUSTOMER. Only VLM can promote to STAFF.
+
+Changes from v4:
+  - Bootstrap at frame 30 (unchanged)
+  - Periodic sweep every ~10 sec (was ~15 sec)
+  - Re-check ALL non-staff tracks on sweeps (not just uncertain)
+  - Budget increased to 300/hour (was 200)
+  - Cooldown reduced to 20 frames (~0.7s, was 30)
+  - Tracks pending for 30+ frames trigger a call (was 30 but
+    was gated behind behavioral score — now ungated)
 """
 
 import base64
@@ -30,18 +35,41 @@ from openai import OpenAI
 VLM_MODEL = "gpt-5-nano"
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
-# Trigger thresholds (aggressive for dynamic scenes)
-PENDING_TRIGGER_FRAMES   = 450    # ~15 sec at 30fps
-PERIODIC_INTERVAL_FRAMES = 3600   # ~2 min at 30fps
-BOOTSTRAP_FRAME          = 120    # ~4 sec — first call
+# Trigger thresholds — aggressive, VLM is the only classifier
+PENDING_TRIGGER_FRAMES   = 30     # ~1 sec — classify new tracks quickly
+PERIODIC_INTERVAL_FRAMES = 300    # ~10 sec — sweep for new people
+BOOTSTRAP_FRAME          = 30     # ~1 sec — first call fires early
 MIN_TRACKS_FOR_CALL      = 1
-COOLDOWN_FRAMES          = 150    # ~5 sec between calls
+COOLDOWN_FRAMES          = 20     # ~0.7 sec between calls
 
-MAX_CALLS_PER_HOUR       = 60
+MAX_CALLS_PER_HOUR       = 300    # Increased from 200 — sole classifier needs more budget
+
+# Re-classification
+RECHECK_INTERVAL_FRAMES  = 900    # ~30 sec — re-ask about non-staff tracks
+                                   # in case VLM missed someone on first pass
+
+# Headcount validation
+HEADCOUNT_BUDGET         = 60     # Separate budget for headcount calls per hour
 
 # Staff photos
 STAFF_PHOTOS_DIR         = "staff_photos"
 MAX_STAFF_PHOTOS_PER_CALL = 6
+
+
+HEADCOUNT_SYSTEM_PROMPT = """You are analyzing an overhead restaurant security camera frame.
+Each person has a bounding box with a yellow track ID label (e.g. ID:7).
+
+Your job: count how many CUSTOMERS (non-staff) are currently visible in this frame.
+
+RULES:
+1. Count anyone SEATED at a table as a customer.
+2. Count anyone standing who appears to be a patron (waiting, looking at menu, etc.).
+3. Do NOT count staff — people who are serving, behind the counter, or carrying items between tables.
+4. Count each visible person only once.
+5. If you see people partially occluded or at the edge of frame, still count them if you can tell they're customers.
+
+Respond ONLY with valid JSON:
+{"customer_count": <number>, "staff_count": <number>, "notes": "<brief observation>"}"""
 
 
 SYSTEM_PROMPT_WITH_PHOTOS = """You are analyzing an overhead restaurant security camera frame.
@@ -58,6 +86,9 @@ CRITICAL RULES — read carefully:
    - Carrying items between areas
 4. If someone is seated at a table, they are a CUSTOMER even if wearing dark clothing.
 5. When in doubt, classify as CUSTOMER — it's better to miss a staff member than to wrongly exclude a customer from the count.
+
+I have also included reference photos of known staff members. If anyone in the camera frame
+matches these reference photos, classify them as STAFF.
 
 Respond ONLY with valid JSON:
 {"staff": [list of track ID numbers who are STANDING/WALKING staff], "customers": [list of track ID numbers who are SEATED or clearly customers], "uncertain": [list you cannot determine]}"""
@@ -78,8 +109,8 @@ Respond ONLY with valid JSON:
 
 class VLMAnnotator:
     """
-    GPT-5 Nano staff detection with staff photo matching.
-    Increased frequency for dynamic restaurant scenes.
+    GPT-5 Nano staff detection — sole authority.
+    Everyone is CUSTOMER until VLM says STAFF.
     """
 
     def __init__(self, api_key: str = None, staff_photos_dir: str = STAFF_PHOTOS_DIR):
@@ -89,10 +120,12 @@ class VLMAnnotator:
         else:
             self.client = None
         self._call_count = 0
+        self._headcount_count = 0      # Separate counter for headcount calls
         self._last_call_frame = -9999
         self._start_time = time.time()
         self._bootstrap_done = False
-        self._asked_ids: set[str] = set()
+        self._asked_ids: dict[str, int] = {}   # track_id → last frame asked
+        self._uncertain_ids: set[str] = set()
 
         # Load staff reference photos
         self._staff_photos_b64: list[tuple[str, str]] = []
@@ -136,6 +169,10 @@ class VLMAnnotator:
         return self.client is not None
 
     def should_call(self, frame_idx: int, pending_tracks: dict[str, int]) -> bool:
+        """
+        Decide whether to call VLM now.
+        pending_tracks: {track_id: total_frames} for all non-staff, non-vlm-classified tracks.
+        """
         if not self.is_available():
             return False
         if self._call_count >= MAX_CALLS_PER_HOUR:
@@ -143,20 +180,31 @@ class VLMAnnotator:
         if frame_idx - self._last_call_frame < COOLDOWN_FRAMES:
             return False
 
-        # Bootstrap
+        # Bootstrap — first call fires early
         if not self._bootstrap_done and frame_idx >= BOOTSTRAP_FRAME:
             if len(pending_tracks) >= MIN_TRACKS_FOR_CALL:
                 return True
 
-        # Periodic sweep
+        # Periodic sweep — re-check everyone
         if frame_idx % PERIODIC_INTERVAL_FRAMES < 2:
-            if len(pending_tracks) >= MIN_TRACKS_FOR_CALL:
-                return True
+            return True   # Always call on sweep, even if all tracks were asked before
 
-        # New pending track around long enough
+        # New track that hasn't been asked yet
         for tid, total_frames in pending_tracks.items():
             if total_frames >= PENDING_TRIGGER_FRAMES and tid not in self._asked_ids:
                 return True
+
+        # Re-ask uncertain tracks
+        for tid in self._uncertain_ids:
+            if tid in pending_tracks and pending_tracks[tid] >= PENDING_TRIGGER_FRAMES * 3:
+                return True
+
+        # Re-check tracks that were asked a long time ago (might have changed behavior)
+        for tid, total_frames in pending_tracks.items():
+            if tid in self._asked_ids:
+                frames_since_asked = frame_idx - self._asked_ids[tid]
+                if frames_since_asked >= RECHECK_INTERVAL_FRAMES:
+                    return True
 
         return False
 
@@ -192,9 +240,8 @@ class VLMAnnotator:
         img_b64 = self.frame_to_base64(annotated)
         id_list = ", ".join(f"ID:{tid}" for tid, _ in track_boxes)
 
-        # Build message content — uniform description only, no photos
         content_parts = []
-        system_prompt = SYSTEM_PROMPT_WITH_PHOTOS
+        system_prompt = SYSTEM_PROMPT_WITH_PHOTOS if self.has_staff_photos else SYSTEM_PROMPT_NO_PHOTOS
 
         content_parts.append({
             "type": "text",
@@ -203,7 +250,7 @@ class VLMAnnotator:
                 f"People visible: {id_list}. "
                 f"Remember: anyone SEATED at a table = CUSTOMER. "
                 f"Only people STANDING and WALKING are potential staff. "
-                f"When in doubt, say customer. "
+                f"When in doubt, say CUSTOMER. "
                 f"Reply with JSON only."
             ),
         })
@@ -215,6 +262,22 @@ class VLMAnnotator:
             },
         })
 
+        # Include staff reference photos if available
+        if self.has_staff_photos:
+            photos_to_send = self._staff_photos_b64[:MAX_STAFF_PHOTOS_PER_CALL]
+            content_parts.append({
+                "type": "text",
+                "text": f"Reference photos of known staff members ({len(photos_to_send)} photos):",
+            })
+            for name, b64 in photos_to_send:
+                content_parts.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/jpeg;base64,{b64}",
+                        "detail": "low",
+                    },
+                })
+
         try:
             response = self.client.chat.completions.create(
                 model=VLM_MODEL,
@@ -222,7 +285,6 @@ class VLMAnnotator:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": content_parts},
                 ],
-                
             )
 
             raw_content = response.choices[0].message.content
@@ -233,7 +295,8 @@ class VLMAnnotator:
             print(f"[VLM] Mode: {'staff photos' if self.has_staff_photos else 'no photos'}")
             print(f"[VLM] Response: '{content}'")
             print(f"[VLM] Finish: {response.choices[0].finish_reason}")
-            print(f"[VLM] Call #{self._call_count + 1}")
+            print(f"[VLM] Call #{self._call_count + 1} "
+                  f"({self.calls_remaining - 1} remaining)")
             print(f"{'='*50}\n")
 
             if not content:
@@ -245,8 +308,7 @@ class VLMAnnotator:
             # Strip markdown fences and extract JSON
             if content.startswith("```"):
                 content = content.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-            
-            # Extract JSON if model added text around it
+
             json_str = content
             start = content.find("{")
             end = content.rfind("}")
@@ -263,8 +325,18 @@ class VLMAnnotator:
             self._last_call_frame = frame_idx
             if not self._bootstrap_done:
                 self._bootstrap_done = True
+
+            # Track which IDs have been asked and WHEN
             for tid, _ in track_boxes:
-                self._asked_ids.add(tid)
+                self._asked_ids[tid] = frame_idx
+
+            # Track uncertain IDs for re-asking later
+            for uid in uncertain:
+                self._uncertain_ids.add(uid)
+            for sid in staff:
+                self._uncertain_ids.discard(sid)
+            for cid in customers:
+                self._uncertain_ids.discard(cid)
 
             return {
                 "staff": staff,
@@ -283,9 +355,102 @@ class VLMAnnotator:
             self._last_call_frame = frame_idx
             return {}
 
+    def headcount(self, frame: np.ndarray,
+                  track_boxes: list[tuple[str, np.ndarray]],
+                  frame_idx: int) -> dict | None:
+        """
+        Ask VLM to count customers visible in the frame.
+        Uses a separate budget from staff classification calls.
+        Returns {"customer_count": N, "staff_count": N, "notes": "..."} or None.
+        """
+        if not self.is_available():
+            return None
+        if self._headcount_count >= HEADCOUNT_BUDGET:
+            return None
+
+        # Annotate frame with boxes so VLM can see who's tracked
+        annotated = self.annotate_frame(frame, track_boxes)
+        img_b64 = self.frame_to_base64(annotated)
+        id_list = ", ".join(f"ID:{tid}" for tid, _ in track_boxes)
+
+        content_parts = [
+            {
+                "type": "text",
+                "text": (
+                    f"Here is the camera frame. "
+                    f"Tracked people: {id_list}. "
+                    f"Count how many CUSTOMERS (non-staff) you see. "
+                    f"Include anyone visible even if not tracked. "
+                    f"Reply with JSON only."
+                ),
+            },
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:image/jpeg;base64,{img_b64}",
+                    "detail": "high",
+                },
+            },
+        ]
+
+        try:
+            response = self.client.chat.completions.create(
+                model=VLM_MODEL,
+                messages=[
+                    {"role": "system", "content": HEADCOUNT_SYSTEM_PROMPT},
+                    {"role": "user", "content": content_parts},
+                ],
+            )
+
+            raw_content = response.choices[0].message.content
+            content = raw_content.strip() if raw_content else ""
+
+            print(f"\n{'='*50}")
+            print(f"[VLM-HEADCOUNT] Frame {frame_idx}")
+            print(f"[VLM-HEADCOUNT] Tracked: {id_list}")
+            print(f"[VLM-HEADCOUNT] Response: '{content}'")
+            print(f"[VLM-HEADCOUNT] Call #{self._headcount_count + 1}"
+                  f"/{HEADCOUNT_BUDGET}")
+            print(f"{'='*50}\n")
+
+            if not content:
+                self._headcount_count += 1
+                return None
+
+            # Strip markdown fences
+            if content.startswith("```"):
+                content = content.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+
+            start = content.find("{")
+            end = content.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                content = content[start:end + 1]
+
+            result = json.loads(content)
+            self._headcount_count += 1
+
+            return {
+                "customer_count": int(result.get("customer_count", 0)),
+                "staff_count": int(result.get("staff_count", 0)),
+                "notes": str(result.get("notes", "")),
+            }
+
+        except json.JSONDecodeError:
+            print(f"[VLM-HEADCOUNT] JSON parse error: '{content}'")
+            self._headcount_count += 1
+            return None
+        except Exception as e:
+            print(f"[VLM-HEADCOUNT] API error: {e}")
+            self._headcount_count += 1
+            return None
+
     @property
     def calls_made(self) -> int:
         return self._call_count
+
+    @property
+    def headcount_calls_made(self) -> int:
+        return self._headcount_count
 
     @property
     def calls_remaining(self) -> int:
