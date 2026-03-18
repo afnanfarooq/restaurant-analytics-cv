@@ -4,6 +4,7 @@ numpy
 streamlit==1.41.0
 torch
 torchvision
+
 deepface
 norfair
 lapx
