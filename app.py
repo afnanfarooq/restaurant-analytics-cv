@@ -1,5 +1,5 @@
 """
-app.py (v6 — fixed video display + output writing)
+app.py (v7 — VLM-only staff classification)
 ────────────────────────────────────────
 Smart Restaurant Customer Counter
 
@@ -9,13 +9,12 @@ Phase 3: Tripwire Counting — count door crossings, exclude staff
 
 Total visitors = initial census customers + tripwire entries
 
-FIXES from v5:
-  - Frame display throttled to every ~0.5s (not every 2 frames) → actually renders
-  - Display frame downscaled before sending to browser → much less I/O
-  - Sidebar updates throttled to every ~1s
-  - Video writer uses append-safe pattern (doesn't overwrite on rerun)
-  - Added time.sleep yield so Streamlit event loop can flush
-  - CSV log opened in append mode on resume
+v7 changes:
+  - VLM is sole authority for STAFF (no gallery, no behavioral promotion)
+  - Everyone defaults to CUSTOMER until VLM says STAFF
+  - VLM headcount every ~60s — VLM count takes priority on discrepancy
+  - Customer dedup kept via AppearanceDedup
+  - Display throttled, chunked video output
 """
 
 import streamlit as st
@@ -30,7 +29,7 @@ from pathlib import Path
 from ultralytics import YOLO
 from streamlit_image_coordinates import streamlit_image_coordinates
 
-from appearance_dedup import AppearanceDedup, StaffBodyGallery
+from appearance_dedup import AppearanceDedup
 from reid_tracker import ReIDTracker
 from vlm_annotator import VLMAnnotator, VLM_MODEL
 from behavioral_classifier import BehavioralClassifier
@@ -42,8 +41,8 @@ warnings.filterwarnings("ignore", message=".*inference tensor outside InferenceM
 # ─────────────────────────────────────────────
 # CONFIG
 # ─────────────────────────────────────────────
-VIDEO_PATH       = "/root/steakaway videos/Raya St_ch2_20260228185934_20260228195934.mp4"
-MODEL_PATH       = "yolov8n.pt"
+VIDEO_PATH       = "D:/steakaway videos/Raya St_ch2_20260228185934_20260228195934.mp4"
+MODEL_PATH       = "yolo26m.pt"
 STAFF_PHOTOS_DIR = "staff_photos"
 
 # Detection
@@ -69,14 +68,14 @@ OUTPUT_VIDEO_PATH  = os.path.join(OUTPUT_DIR, "annotated_output.mp4")
 OUTPUT_CSV_LOG     = os.path.join(OUTPUT_DIR, "crossing_log.csv")
 OUTPUT_CSV_SUMMARY = os.path.join(OUTPUT_DIR, "summary.csv")
 
-# ── Display throttling (THE KEY FIX) ──
-DISPLAY_INTERVAL_SEC   = 0.4    # Show a frame in Streamlit at most every 0.4s
-SIDEBAR_INTERVAL_SEC   = 1.0    # Update sidebar counters every 1s
-DISPLAY_MAX_WIDTH      = 800    # Downscale displayed frame to this width
+# Display throttling
+DISPLAY_INTERVAL_SEC   = 0.4
+SIDEBAR_INTERVAL_SEC   = 1.0
+DISPLAY_MAX_WIDTH      = 800
 
-# ── VLM Headcount validation ──
-HEADCOUNT_INTERVAL_SEC = 60     # VLM headcount every 60s during COUNTING phase
-HEADCOUNT_DISCREPANCY  = 2      # Flag if VLM count differs by this much
+# VLM Headcount validation
+HEADCOUNT_INTERVAL_SEC = 60
+HEADCOUNT_DISCREPANCY  = 2
 
 
 # ─────────────────────────────────────────────
@@ -261,7 +260,6 @@ def undo_staff_counts(ts, str_id):
 
 
 def downscale_for_display(frame_rgb, max_w=DISPLAY_MAX_WIDTH):
-    """Shrink frame before sending to browser — saves huge I/O."""
     h, w = frame_rgb.shape[:2]
     if w <= max_w:
         return frame_rgb
@@ -277,7 +275,6 @@ def downscale_for_display(frame_rgb, max_w=DISPLAY_MAX_WIDTH):
 def init_state():
     defaults = {
         "reid_tracker": None, "dedup": None,
-        "staff_gallery": StaffBodyGallery(),
         "vlm": None, "classifier": None,
         "tracks": {},
         "tripwire": None,
@@ -290,9 +287,9 @@ def init_state():
         "census_end_frame": 0, "last_frame_idx": 0,
         "running": False, "error_msg": None,
         "vlm_log": [], "event_log": [],
-        "frames_written": 0,           # Track how many frames written to video
-        "headcount_log": [],           # VLM headcount validation results
-        "last_headcount_frame": 0,     # Last frame headcount was run
+        "frames_written": 0,
+        "headcount_log": [],
+        "last_headcount_frame": 0,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -307,7 +304,6 @@ init_state()
 st.title("Smart Restaurant Counter")
 st.caption("Tripwire entry counting · Initial census · Staff excluded")
 
-# Main content area — reserve placeholders immediately
 main_area = st.container()
 frame_placeholder = main_area.empty()
 info_bar = main_area.empty()
@@ -338,23 +334,15 @@ with st.sidebar:
     if st.button("→ Mark as Staff", use_container_width=True) and override_id.strip():
         sid = override_id.strip()
         td = st.session_state.tracks
-        rt = st.session_state.reid_tracker
-        if sid in td and rt is not None:
+        if sid in td:
             t = td[sid]
-            try:
-                embs = rt.get_body_embeddings_list(int(sid))
-            except (ValueError, AttributeError):
-                embs = []
-            if embs:
-                label = st.session_state.staff_gallery.add_staff(embeddings=embs)
-                t.role = "STAFF"
-                t.staff_label = label
-                t.classified_by = "manual"
-                st.session_state.staff_ids.add(sid)
-                undo_staff_counts(t, sid)
-                st.success(f"ID {sid} → STAFF ({label})")
-            else:
-                st.warning(f"Track {sid} has no embeddings yet.")
+            label = f"S{len(st.session_state.staff_ids)+1}"
+            t.role = "STAFF"
+            t.staff_label = label
+            t.classified_by = "manual"
+            st.session_state.staff_ids.add(sid)
+            undo_staff_counts(t, sid)
+            st.success(f"ID {sid} → STAFF ({label})")
         else:
             st.warning(f"Track {sid} not found.")
 
@@ -409,7 +397,6 @@ if st.session_state.phase == "CALIBRATION" and st.session_state.running:
     pts = st.session_state.click_points
     num_pts = len(pts)
 
-    # Draw existing points on preview
     preview = first_frame.copy()
     for i, (px, py) in enumerate(pts):
         if i < 2:
@@ -429,7 +416,6 @@ if st.session_state.phase == "CALIBRATION" and st.session_state.running:
 
     preview_rgb = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
 
-    # Instructions
     if num_pts == 0:
         frame_placeholder.info("**Step 1:** Click the LEFT side of the doorway")
     elif num_pts == 1:
@@ -439,7 +425,6 @@ if st.session_state.phase == "CALIBRATION" and st.session_state.running:
     else:
         frame_placeholder.success("**Tripwire ready!** Press Confirm below.")
 
-    # Clickable image — use main area
     display_width = min(frame_w, 1200)
     scale = display_width / frame_w
     display_h = int(frame_h * scale)
@@ -452,7 +437,6 @@ if st.session_state.phase == "CALIBRATION" and st.session_state.running:
             key=f"calib_click_{num_pts}",
         )
 
-    # Process click
     if coords is not None and num_pts < 3:
         real_x = int(coords["x"] / scale)
         real_y = int(coords["y"] / scale)
@@ -526,19 +510,15 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
     dedup: AppearanceDedup = st.session_state.dedup
 
     tripwire: Tripwire = st.session_state.tripwire
-    staff_gallery: StaffBodyGallery = st.session_state.staff_gallery
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    # ── FIX: Video writer — use a UNIQUE temp file per chunk, concatenate later ──
-    # On resume, write to a new chunk file so we never overwrite previous work.
     chunk_idx = st.session_state.get("video_chunk_idx", 0)
     chunk_path = os.path.join(OUTPUT_DIR, f"chunk_{chunk_idx:04d}.mp4")
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     video_writer = cv2.VideoWriter(
         chunk_path, fourcc, fps, (frame_w_init, frame_h_init))
 
-    # ── FIX: CSV log — append mode on resume ──
     resume_frame = st.session_state.last_frame_idx
     is_resuming = resume_frame > 0
     csv_mode = "a" if is_resuming and os.path.exists(OUTPUT_CSV_LOG) else "w"
@@ -564,10 +544,8 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
 
     census_end = st.session_state.census_end_frame
 
-    # Force an initial render so the placeholder is visible
     frame_placeholder.info(f"Processing video… (resuming from frame {resume_frame})")
 
-    # ── FIX: Wall-clock timers for display throttling ──
     last_display_time = 0.0
     last_sidebar_time = 0.0
     frames_in_chunk = 0
@@ -587,7 +565,7 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
             if frame is None or frame.size == 0:
                 continue
 
-            # ── YOLO (FP16 + resized) ──
+            # ── YOLO ──
             try:
                 if yolo_scale is not None:
                     small = cv2.resize(frame,
@@ -656,8 +634,6 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                     ts.behavioral_score = cp.staff_score
 
             # ── VLM — sole authority for STAFF classification ──
-            # Everyone defaults to CUSTOMER. Only VLM (or manual override
-            # or staff gallery re-ID) can promote to STAFF.
             unclassified_for_vlm = {}
             for track_id, box in tracks:
                 str_id = str(track_id)
@@ -684,14 +660,7 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                                 ts = all_tracks[sid]
                                 ts.vlm_classified = True
                                 if ts.role != "STAFF":
-                                    try:
-                                        embs = reid_tracker.get_body_embeddings_list(int(sid))
-                                    except (ValueError, AttributeError):
-                                        embs = []
-                                    if embs:
-                                        label = staff_gallery.add_staff(embeddings=embs)
-                                    else:
-                                        label = f"S{len(st.session_state.staff_ids)+1}"
+                                    label = f"S{len(st.session_state.staff_ids)+1}"
                                     ts.role = "STAFF"
                                     ts.staff_label = label
                                     ts.classified_by = "vlm"
@@ -741,23 +710,6 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                             tid, ts.role, ts.classified_by or "",
                             round(ts.behavioral_score, 1)])
 
-            # ── Staff body gallery re-check ──
-            if frame_idx % 30 == 0:
-                for tid, ts in all_tracks.items():
-                    if ts.role == "STAFF" or frame_idx - ts.last_seen > 30:
-                        continue
-                    try:
-                        emb = reid_tracker.get_body_embedding(int(tid))
-                    except (ValueError, AttributeError):
-                        emb = None
-                    if emb is not None:
-                        is_match, slabel = staff_gallery.check(emb)
-                        if is_match:
-                            ts.role = "STAFF"
-                            ts.staff_label = slabel
-                            ts.classified_by = "gallery"
-                            st.session_state.staff_ids.add(tid)
-
             # ── Compute live count (used by headcount + status bar) ──
             live_inside = max(0,
                 st.session_state.census_count
@@ -771,7 +723,6 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                 headcount_interval = int(HEADCOUNT_INTERVAL_SEC * fps)
                 frames_since = frame_idx - st.session_state.last_headcount_frame
                 if frames_since >= headcount_interval:
-                    # Build annotated frame with all visible boxes
                     hc_boxes = []
                     for track_id, box in tracks:
                         str_id = str(track_id)
@@ -801,19 +752,19 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                                     f"VLM sees {vlm_count} customers, "
                                     f"tracker says {tracker_count} "
                                     f"(diff: {diff:+d})")
-                                # Auto-correct upward if VLM consistently
-                                # sees more than the tracker
-                                if diff > 0 and len(st.session_state.headcount_log) >= 2:
-                                    prev = st.session_state.headcount_log[-2]
-                                    if prev["diff"] > 0:
-                                        adjustment = min(diff, prev["diff"])
-                                        st.session_state.census_count += adjustment
-                                        st.session_state.total_visitors = (
-                                            st.session_state.census_count
-                                            + st.session_state.entry_count)
-                                        log_event(frame_idx, fps,
-                                            f"📊 **AUTO-ADJUST** census +{adjustment} "
-                                            f"(VLM confirmed undercounting twice)")
+                                # VLM is authoritative — adjust immediately
+                                st.session_state.census_count += diff
+                                st.session_state.census_count = max(
+                                    0, st.session_state.census_count)
+                                st.session_state.total_visitors = (
+                                    st.session_state.census_count
+                                    + st.session_state.entry_count)
+                                live_inside = vlm_count
+                                log_event(frame_idx, fps,
+                                    f"📊 **ADJUSTED** to VLM count: "
+                                    f"{vlm_count} inside "
+                                    f"(census baseline now "
+                                    f"{st.session_state.census_count})")
                             else:
                                 log_event(frame_idx, fps,
                                     f"✅ Headcount OK — VLM: {vlm_count}, "
@@ -847,7 +798,7 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                             frame_idx, fps, frame_h,
                             st.session_state.phase)
 
-            # ── ALWAYS write every frame to video (this is cheap) ──
+            # ── Write every frame to video ──
             video_writer.write(frame)
             frames_in_chunk += 1
 
@@ -859,12 +810,9 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                 for tid in stale:
                     del all_tracks[tid]
 
-            # ──────────────────────────────────────────────
-            # FIX: Throttled display — wall-clock based
-            # ──────────────────────────────────────────────
+            # ── Throttled display — wall-clock based ──
             now = time.monotonic()
 
-            # Update sidebar at ~1 Hz
             if now - last_sidebar_time >= SIDEBAR_INTERVAL_SEC:
                 last_sidebar_time = now
                 counter_placeholder.metric("Customers Inside", live_inside)
@@ -878,8 +826,8 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                           if frame_idx - ts.last_seen <= 30]
                 staff_placeholder.markdown(
                     f"**Staff:** {len(st.session_state.staff_ids)}  \n"
-                    f"**Gallery:** {staff_gallery.count()}  \n"
-                    f"**VLM calls:** {vlm.calls_made}")
+                    f"**VLM calls:** {vlm.calls_made}  \n"
+                    f"**Headcounts:** {vlm.headcount_calls_made}")
                 tlines = []
                 for tid in active[:15]:
                     ts = all_tracks[tid]
@@ -894,14 +842,12 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                 if recent:
                     event_log_placeholder.markdown("\n\n".join(reversed(recent)))
 
-            # Display frame at ~2.5 fps to browser (every 0.4s)
             if now - last_display_time >= DISPLAY_INTERVAL_SEC:
                 last_display_time = now
                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 small_rgb = downscale_for_display(frame_rgb)
                 frame_placeholder.image(small_rgb, channels="RGB",
                                         use_container_width=True)
-                # Yield to Streamlit event loop so the image actually flushes
                 time.sleep(0.01)
 
     except Exception:
@@ -913,13 +859,12 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
         video_writer.release()
         csv_file.close()
 
-        # Track chunk for later concatenation
         st.session_state.frames_written += frames_in_chunk
         st.session_state["video_chunk_idx"] = chunk_idx + 1
         print(f"[INFO] Chunk {chunk_idx} written: {frames_in_chunk} frames "
               f"(total across all chunks: {st.session_state.frames_written})")
 
-        # ── Concatenate all chunks into final output ──
+        # Concatenate all chunks into final output
         try:
             chunk_files = sorted(
                 [f for f in os.listdir(OUTPUT_DIR) if f.startswith("chunk_") and f.endswith(".mp4")])
@@ -950,6 +895,7 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                 sw.writerow(["total_visitors", st.session_state.total_visitors])
                 sw.writerow(["staff_identified", len(st.session_state.staff_ids)])
                 sw.writerow(["vlm_calls", vlm.calls_made])
+                sw.writerow(["headcount_calls", vlm.headcount_calls_made])
             info_bar.success(
                 f"## Final Results\n\n"
                 f"**Total customer visits: {st.session_state.total_visitors}**\n\n"
@@ -957,7 +903,8 @@ elif st.session_state.phase in ("CENSUS", "COUNTING") and st.session_state.runni
                 f"New entries: {st.session_state.entry_count}\n\n"
                 f"Exits: {st.session_state.exit_count}\n\n"
                 f"Staff excluded: {len(st.session_state.staff_ids)}\n\n"
-                f"VLM calls: {vlm.calls_made}\n\n"
+                f"VLM calls: {vlm.calls_made} | "
+                f"Headcounts: {vlm.headcount_calls_made}\n\n"
                 f"Frames written: {st.session_state.frames_written}")
             counter_placeholder.metric(
                 "Total Customer Visits", st.session_state.total_visitors)
@@ -974,7 +921,9 @@ elif not st.session_state.running:
     2. **Census** ({CENSUS_DURATION_SEC}s) — count people already inside, identify staff
     3. **Counting** — count each door crossing, staff excluded
 
-    **Staff detection:** behavioral classifier + VLM (sparse) + body gallery re-ID
+    **Staff detection:** VLM only (GPT-5 Nano) + manual override
+
+    **Headcount validation:** VLM counts customers every {HEADCOUNT_INTERVAL_SEC}s — takes priority on mismatch
 
     **Total visitors = census customers + tripwire entries**
     """)
